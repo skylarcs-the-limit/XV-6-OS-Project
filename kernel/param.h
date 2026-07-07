@@ -9,7 +9,15 @@
 #define MAXOPBLOCKS  10  // max # of blocks any FS op writes
 #define LOGBLOCKS    (MAXOPBLOCKS*3)  // max data blocks in on-disk log
 #define NBUF         (MAXOPBLOCKS*3)  // size of disk block cache
-#define FSSIZE       2000  // size of file system in blocks
+#define FSSIZE       80000  
 #define MAXPATH      128   // maximum file path name
 #define USERSTACK    1     // user stack pages
+#define MAX_PHYS_FRAMES   50   // limit physical memory artificially
+#define SWAP_PAGES        2048   // total swap slots available
+// In kernel/param.h
 
+
+// Add these to the bottom of param.h:
+#define SWAP_START_BLOCK 20000
+#define DISK_REGION_SIZE 10000
+#define NUM_DISKS 4

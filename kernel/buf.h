@@ -8,5 +8,9 @@ struct buf {
   struct buf *prev; // LRU cache list
   struct buf *next;
   uchar data[BSIZE];
+
+  struct buf *qnext; // Next buffer in the disk queue
+  int proc_priority; // For scheduler-aware disk queue
+  int pid;
 };
 

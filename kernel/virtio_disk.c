@@ -15,6 +15,7 @@
 #include "fs.h"
 #include "buf.h"
 #include "virtio.h"
+#include "proc.h"
 
 // the address of virtio mmio register r.
 #define R(r) ((volatile uint32 *)(VIRTIO0 + (r)))
@@ -57,6 +58,102 @@ static struct disk {
   struct spinlock vdisk_lock;
   
 } disk;
+
+// Add to top of virtio_disk.c
+#define RAID_MODE 0 // 0: Striping, 1: Mirroring, 5: Parity
+#define NUM_DISKS 4
+#define DISK_REGION_SIZE 10000 // Assume each simulated disk gets 10k blocks
+#define LATENCY_C 10           // Constant C for rotational delay
+
+int disk_sched_policy = 0; // 0 = FCFS, 1 = SSTF
+uint current_head_pos = 0;
+
+struct {
+  struct spinlock lock;
+  struct buf *head; // Head of the pending disk queue
+} disk_queue;
+
+// Helper: Calculate Latency
+uint calculate_latency(uint target_block) {
+  int diff = current_head_pos - target_block;
+  if (diff < 0) diff = -diff;
+  return diff + LATENCY_C;
+}
+
+// New System Call Implementation
+uint64 sys_setdisksched(void) {
+  int policy;
+  argint(0, &policy);
+  if (policy != 0 && policy != 1) return -1;
+
+  acquire(&disk_queue.lock);
+  disk_sched_policy = policy;
+  release(&disk_queue.lock);
+  return 0;
+}
+
+// RAID Mapping Function
+uint map_raid_block(uint logical_block, int *target_disk) {
+  if (RAID_MODE == 0) {
+    // RAID 0: Striping
+    *target_disk = logical_block % NUM_DISKS;
+    return logical_block / NUM_DISKS;
+  } else if (RAID_MODE == 1) {
+    // RAID 1: Mirroring (Simulated - writing to disk 0 and 1)
+    *target_disk = logical_block % 2; // Read from either 0 or 1
+    return logical_block / 2;
+  } else if (RAID_MODE == 5) {
+    // RAID 5: Striping with Parity
+  //  int parity_disk = logical_block % NUM_DISKS;
+    *target_disk = (logical_block + 1) % NUM_DISKS; // Simplified data target
+    return logical_block / (NUM_DISKS - 1);
+  }
+  return logical_block;
+}
+
+void disk_queue_insert(struct buf *b) {
+  struct proc *p = myproc();
+  if (p) {
+    b->proc_priority = p->queue_level; // From PA2
+    b->pid = p->pid;
+  } else {
+    b->proc_priority = 4; // Lowest
+  }
+
+  b->qnext = 0;
+
+  if (!disk_queue.head) {
+    disk_queue.head = b;
+  } else {
+    // Insert based on policy (FCFS, SSTF, and Priority)
+    struct buf *curr = disk_queue.head;
+    struct buf *prev = 0;
+
+    while (curr) {
+      // Priority overrides standard policy [cite: 108]
+      if (b->proc_priority < curr->proc_priority) {
+        break; 
+      } else if (b->proc_priority == curr->proc_priority) {
+         if (disk_sched_policy == 1) { // SSTF
+           if (calculate_latency(b->blockno) < calculate_latency(curr->blockno)) {
+             break;
+           }
+         }
+         // If FCFS, just go to the end of this priority block
+      }
+      prev = curr;
+      curr = curr->qnext;
+    }
+
+    if (!prev) {
+      b->qnext = disk_queue.head;
+      disk_queue.head = b;
+    } else {
+      b->qnext = prev->qnext;
+      prev->qnext = b;
+    }
+  }
+}
 
 void
 virtio_disk_init(void)
@@ -215,13 +312,40 @@ alloc3_desc(int *idx)
 void
 virtio_disk_rw(struct buf *b, int write)
 {
-  uint64 sector = b->blockno * (BSIZE / 512);
-
+  // acquire lock before modifying global disk state
   acquire(&disk.vdisk_lock);
 
-  // the spec's Section 5.2 says that legacy block operations use
-  // three descriptors: one for type/reserved/sector, one for the
-  // data, one for a 1-byte status result.
+  // --- PA4: Update Process Statistics ---
+  struct proc *p = myproc();
+  if (p) {
+    if (write) {
+      p->disk_writes++;
+    } else {
+      p->disk_reads++;
+    }
+    // calculate_latency() must be defined above this function
+    uint lat = calculate_latency(b->blockno);
+    p->total_disk_latency += lat;
+    p->disk_requests++;
+  }
+
+ // --- PA4: Calculate RAID Mapping ---
+  uint physical_sector;
+  uint mapped_block;
+
+  // --- PA4: Physical Mapping ---
+  // (RAID math is now handled safely in swap.c)
+  mapped_block = b->blockno; 
+  physical_sector = mapped_block * (BSIZE / 512);
+  current_head_pos = mapped_block;
+
+  // --- PA4: Insert into Scheduled Queue ---
+current_head_pos = mapped_block;
+
+  // --- PA4: Insert into Scheduled Queue ---
+  acquire(&disk_queue.lock);
+  disk_queue_insert(b);
+  release(&disk_queue.lock);
 
   // allocate the three descriptors.
   int idx[3];
@@ -234,7 +358,6 @@ virtio_disk_rw(struct buf *b, int write)
 
   // format the three descriptors.
   // qemu's virtio-blk.c reads them.
-
   struct virtio_blk_req *buf0 = &disk.ops[idx[0]];
 
   if(write)
@@ -242,7 +365,9 @@ virtio_disk_rw(struct buf *b, int write)
   else
     buf0->type = VIRTIO_BLK_T_IN; // read the disk
   buf0->reserved = 0;
-  buf0->sector = sector;
+  
+  // PA4 Change: Use the mapped physical sector instead of logical sector
+  buf0->sector = physical_sector;
 
   disk.desc[idx[0]].addr = (uint64) buf0;
   disk.desc[idx[0]].len = sizeof(struct virtio_blk_req);
@@ -268,13 +393,16 @@ virtio_disk_rw(struct buf *b, int write)
   b->disk = 1;
   disk.info[idx[0]].b = b;
 
+  // PA4 Change: Update the disk head position to the new physical block
+  current_head_pos = mapped_block;
+
   // tell the device the first index in our chain of descriptors.
   disk.avail->ring[disk.avail->idx % NUM] = idx[0];
 
   __sync_synchronize();
 
   // tell the device another avail ring entry is available.
-  disk.avail->idx += 1; // not % NUM ...
+  disk.avail->idx += 1;
 
   __sync_synchronize();
 
@@ -285,12 +413,24 @@ virtio_disk_rw(struct buf *b, int write)
     sleep(b, &disk.vdisk_lock);
   }
 
+  // --- PA4: Remove from queue once complete ---
+  acquire(&disk_queue.lock);
+  if (disk_queue.head == b) {
+    disk_queue.head = b->qnext;
+  } else {
+    struct buf *curr = disk_queue.head;
+    while(curr && curr->qnext != b) {
+      curr = curr->qnext;
+    }
+    if (curr) curr->qnext = b->qnext;
+  }
+  release(&disk_queue.lock);
+
   disk.info[idx[0]].b = 0;
   free_chain(idx[0]);
 
   release(&disk.vdisk_lock);
 }
-
 void
 virtio_disk_intr()
 {

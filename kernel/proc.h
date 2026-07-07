@@ -18,6 +18,16 @@ struct context {
   uint64 s11;
 };
 
+
+// Add this in proc.h (outside struct proc, at the top level)
+struct vmstats {
+    int page_faults;
+    int pages_evicted;
+    int pages_swapped_in;
+    int pages_swapped_out;
+    int resident_pages;
+};
+
 // Per-CPU state.
 struct cpu {
   struct proc *proc;          // The process running on this cpu, or null.
@@ -91,6 +101,14 @@ struct proc {
   int killed;                  // If non-zero, have been killed
   int xstate;                  // Exit status to be returned to parent's wait
   int pid;                     // Process ID
+  int syscallcounter;          // Number of system calls made by the process
+
+  // PA 2 Additions:
+  int queue_level;             // Current MLFQ queue level (0-3)
+  int ticks_in_current_slice;  // Ticks consumed in the current time slice
+  int ticks[4];           // Total ticks consumed at each level
+  int times_scheduled;    // Number of times the process has been scheduled
+  int syscall_count_snapshot; // Total system calls made at the time of scheduling
 
   // wait_lock must be held when using this:
   struct proc *parent;         // Parent process
@@ -104,4 +122,18 @@ struct proc {
   struct file *ofile[NOFILE];  // Open files
   struct inode *cwd;           // Current directory
   char name[16];               // Process name (debugging)
+
+  int page_faults;
+  int pages_evicted;
+  int pages_swapped_in;
+  int pages_swapped_out;
+  int resident_pages;
+  // Inside struct proc (append to your PA3 stats)
+uint disk_reads;
+uint disk_writes;
+uint total_disk_latency; 
+uint disk_requests;      // To calculate average later
+
 };
+extern struct proc proc[];
+

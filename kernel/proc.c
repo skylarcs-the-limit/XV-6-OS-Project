@@ -20,6 +20,14 @@ static void freeproc(struct proc *p);
 
 extern char trampoline[]; // trampoline.S
 
+// Inside struct proc, add:
+int page_faults;
+int pages_evicted;
+int pages_swapped_in;
+int pages_swapped_out;
+int resident_pages;
+int mlfq_level;        // already exists from PA2 — confirm field name
+
 // helps ensure that wakeups of wait()ing
 // parents are not lost. helps obey the
 // memory model when using p->parent.
@@ -124,6 +132,15 @@ allocproc(void)
 found:
   p->pid = allocpid();
   p->state = USED;
+  p->syscallcounter = 0;  // Initialize system call counter for new process
+
+  // PA-2 Additions: SC-MLFQ Scheduling Parameters Initialization
+  p->queue_level = 0;             // Start at highest priority queue
+  p->ticks_in_current_slice = 0;  // No ticks consumed yet
+  for(int i = 0; i < 4; i++) {
+    p->ticks[i] = 0;              // Initialize ticks consumed at each level to 0
+  }
+  p->times_scheduled = 0;        // Not scheduled yet
 
   // Allocate a trapframe page.
   if((p->trapframe = (struct trapframe *)kalloc()) == 0){
@@ -145,6 +162,16 @@ found:
   memset(&p->context, 0, sizeof(p->context));
   p->context.ra = (uint64)forkret;
   p->context.sp = p->kstack + PGSIZE;
+
+p->page_faults     = 0;
+p->pages_evicted   = 0;
+p->pages_swapped_in  = 0;
+p->pages_swapped_out = 0;
+p->resident_pages  = 0;
+p->disk_reads = 0;
+p->disk_writes = 0;
+p->total_disk_latency = 0;
+p->disk_requests = 0;
 
   return p;
 }
@@ -233,9 +260,7 @@ userinit(void)
 
 // Grow or shrink user memory by n bytes.
 // Return 0 on success, -1 on failure.
-int
-growproc(int n)
-{
+int growproc(int n) {
   uint64 sz;
   struct proc *p = myproc();
 
@@ -244,9 +269,10 @@ growproc(int n)
     if(sz + n > TRAPFRAME) {
       return -1;
     }
-    if((sz = uvmalloc(p->pagetable, sz, sz + n, PTE_W)) == 0) {
-      return -1;
-    }
+    // LAZY ALLOCATION FIX: Just increment size.
+    // Do NOT call uvmalloc here. The pages will be allocated dynamically 
+    // when the process touches them and triggers usertrap().
+    sz += n; 
   } else if(n < 0){
     sz = uvmdealloc(p->pagetable, sz, sz + n);
   }
@@ -438,28 +464,70 @@ scheduler(void)
     intr_off();
 
     int found = 0;
-    for(p = proc; p < &proc[NPROC]; p++) {
-      acquire(&p->lock);
-      if(p->state == RUNNABLE) {
-        // Switch to chosen process.  It is the process's job
-        // to release its lock and then reacquire it
-        // before jumping back to us.
-        p->state = RUNNING;
-        c->proc = p;
-        swtch(&c->context, &p->context);
+    int max_priority = 4; // Lower number means higher priority
 
-        // Process is done running for now.
-        // It should have changed its p->state before coming back.
-        c->proc = 0;
-        found = 1;
+    // 1st Loop : Find the highest priority level with RUNNABLE processes
+    for (struct proc *pTemp = proc; pTemp < &proc[NPROC]; pTemp++) {
+    
+      acquire(&pTemp->lock);
+      if (pTemp->state == RUNNABLE && pTemp->queue_level < max_priority) {
+        max_priority = pTemp->queue_level;
       }
-      release(&p->lock);
+      release(&pTemp->lock);
+
     }
+
+    // 2nd Loop : Schedule the first RUNNABLE process found at the highest priority level
+    if (max_priority < 4) { // If we found at least one RUNNABLE process
+      for (p = proc; p < &proc[NPROC]; p++) {
+        acquire(&p->lock);
+        
+        if (p->state == RUNNABLE && p->queue_level == max_priority) {
+          
+          // PA-2 Additions: Update scheduling statistics for the chosen process
+          p->ticks_in_current_slice = 0; // Reset ticks in current slice when scheduled
+          p->times_scheduled++; // Increment times scheduled
+          p->syscall_count_snapshot = p->syscallcounter; // Snapshot syscall count at time of scheduling
+
+          // Switch to chosen process.  It is the process's job
+          // to release its lock and then reacquire it
+          // before jumping back to us.
+          p->state = RUNNING;
+          c->proc = p;
+          swtch(&c->context, &p->context);
+
+          // Process is done running for now.
+          // It should have changed its p->state before coming back.
+          c->proc = 0;
+          found = 1;
+
+        }
+        release(&p->lock);
+      }
+    }
+
     if(found == 0) {
       // nothing to run; stop running on this core until an interrupt.
       asm volatile("wfi");
     }
   }
+}
+
+// Boost all processes to the highest priority level (queue 0)
+// every 128 ticks to prevent starvation of lower priority processes.
+void global_priority_boost() {
+  
+  struct proc *p;
+
+  for (p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock); // Acquire process lock to safely modify scheduling parameters
+    if (p->state == RUNNABLE || p->state == SLEEPING || p->state == RUNNING) { // Only boost processes that are RUNNABLE, SLEEPING, or RUNNING (not ZOMBIE or USED states)
+      p->queue_level = 0; // Boost to highest priority queue
+      p->ticks_in_current_slice = 0; // Reset time slice ticks
+    }
+    release(&p->lock);
+  }
+
 }
 
 // Switch to scheduler.  Must hold only p->lock
@@ -687,4 +755,135 @@ procdump(void)
     printf("%d %s %s", p->pid, state, p->name);
     printf("\n");
   }
+}
+
+// Get parent process ID of the current process.
+// Returns -1 if the process has no parent.
+int getppid(void) {
+
+  struct proc *process = myproc(); // Get current process
+  int ppid;
+
+  acquire(&wait_lock);  // Acquire wait_lock to safely access parent pointer
+  if (process->parent) {
+    ppid = process->parent->pid;
+  } else {
+    ppid = -1;  // Return -1 if no parent exists
+  }
+
+  release(&wait_lock); // Release wait_lock after accessing parent pointer
+
+  return ppid;
+
+}
+
+// Get the number of alive children of the current process.
+// Only counts children that are not UNUSED or ZOMBIE.
+int getnumchild(void) {
+
+  struct proc *process = myproc(); // Get current process
+  struct proc *pp; // Pointer to iterate through process table
+  int numchildren = 0;
+
+  acquire(&wait_lock);  // Acquire wait_lock to safely access process table and parent pointers
+
+  for(pp = proc; pp < &proc[NPROC]; pp++){
+    if(pp->parent == process){
+      
+      acquire(&pp->lock);  // Acquire child's lock to check its state
+      if(pp->state != UNUSED && pp->state != ZOMBIE){
+        numchildren++;  // Count only alive children
+      }
+      release(&pp->lock); // Release child's lock after checking state
+
+    }
+  }
+
+  release(&wait_lock); // Release wait_lock after iterating through process table
+  return numchildren;
+
+}
+
+// Get the system call count for a child process with the given PID.
+// Returns the syscall counter if the process is a child of the current process.
+// Returns -1 if the process is not found or not a child.
+int getchildsyscount(int pid) {
+
+  struct proc *process = myproc();
+  struct proc *pp;
+  int syscallcount = -1;
+
+  acquire(&wait_lock);  // Acquire wait_lock to safely access parent pointers
+
+  for (pp = proc; pp < &proc[NPROC]; pp++){
+    
+    if(pp->pid == pid) {  // Find the process with matching PID
+
+      if(pp->parent == process) {  // Verify it's the current process' child
+        acquire(&pp->lock);
+        syscallcount = pp->syscallcounter;  // Read the syscall counter
+        release(&pp->lock);
+      }
+
+      break;  // PID found, exit loop
+
+    }
+
+  }
+
+  release(&wait_lock); // Release wait_lock after searching for the process
+  return syscallcount;
+
+}
+
+// Get the MLFQ scheduling information for a process with the given PID.
+// Returns 0 on success and fills the provided mlfqinfo struct.
+// Returns -1 if the process is not found.
+int getmlfqinfo(int pid, uint64 struct_ptr) {
+
+  struct proc *p; // Pointer to iterate through process table
+  struct mlfqinfo temp_info; // Temporary struct to hold scheduling info
+  int found = 0; // Flag to indicate if the process with the given PID is found
+
+  // Iterate through process table to find the process with the given PID
+  for (p = proc; p < &proc[NPROC]; p++) {
+
+    // Acquire process lock to safely access scheduling information
+    acquire(&p->lock);
+
+    if (p->pid == pid && p->state != UNUSED && p->state != USED) { // Check if PID matches and process is valid, and the stats are meaningful (not UNUSED or USED state)
+      
+      // Fill the temp_info struct with the process's scheduling information
+      temp_info.level = p->queue_level;
+      temp_info.ticks[0] = p->ticks[0];
+      temp_info.ticks[1] = p->ticks[1];
+      temp_info.ticks[2] = p->ticks[2];
+      temp_info.ticks[3] = p->ticks[3];
+      temp_info.times_scheduled = p->times_scheduled;
+      temp_info.total_syscalls = p->syscallcounter;
+
+      found = 1;
+      
+      // Release the lock before copying data to user space
+      release(&p->lock);
+      break; 
+    
+    }
+    
+    release(&p->lock);
+
+  }
+
+  if (!found) {
+    return -1; // Process with given PID not found
+  }
+
+  // Safely copy kernel-space struct data over to user-space struct pointer
+  struct proc *current_process = myproc(); // Get current process to access its pagetable
+  if (copyout(current_process->pagetable, (uint64)struct_ptr, (char *)&temp_info, sizeof(temp_info)) < 0) {
+    return -1; // Return -1 if copyout fails
+  }
+
+  return 0; // Success
+
 }

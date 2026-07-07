@@ -9,6 +9,8 @@
 struct spinlock tickslock;
 uint ticks;
 
+void global_priority_boost(void); // Forward declaration of global priority boost function
+
 extern char trampoline[], uservec[];
 
 // in kernelvec.S, calls kerneltrap().
@@ -68,9 +70,63 @@ usertrap(void)
     syscall();
   } else if((which_dev = devintr()) != 0){
     // ok
-  } else if((r_scause() == 15 || r_scause() == 13) &&
-            vmfault(p->pagetable, r_stval(), (r_scause() == 13)? 1 : 0) != 0) {
-    // page fault on lazily-allocated page
+  } else if (r_scause() == 13 || r_scause() == 15) {
+    uint64 va = PGROUNDDOWN(r_stval());
+    pte_t *pte = walk(p->pagetable, va, 0);
+    char *mem;
+
+    if (pte && !(*pte & PTE_V) && (*pte & PTE_S)) {
+        // --- SWAP-IN PATH ---
+        int slot = (int)((*pte) >> 10);
+        uint flags = (*pte) & 0x3FF;
+
+        mem = kalloc();
+        if (mem == 0) {
+            mem = (char*)evict_page();
+            if (mem == 0) { p->killed = 1; goto fault_end; }
+        }
+
+        swap_read(slot, mem);
+        swap_free(slot);
+
+        *pte = PA2PTE(mem) | (flags & ~PTE_S) | PTE_V;
+        sfence_vma();
+
+        frame_register((uint64)mem, p, va);
+        p->pages_swapped_in++;
+        p->resident_pages++;
+        p->page_faults++;
+
+    } else {
+        // --- NORMAL PAGE FAULT (lazy alloc) PATH ---
+        
+        // FIX 1: Only check if it exceeds heap boundary
+        if (va >= p->sz) {
+            p->killed = 1;
+            goto fault_end; // FIX 2: Never return -1
+        }
+
+        mem = kalloc();
+        if (mem == 0) {
+            uint64 free_pa = evict_page();
+            if (free_pa == 0) { p->killed = 1; goto fault_end; }
+            mem = (char*)free_pa;
+            memset(mem, 0, PGSIZE);
+        }
+
+        if (mappages(p->pagetable, va, PGSIZE, (uint64)mem, PTE_W|PTE_R|PTE_U) < 0) {
+            kfree(mem);
+            p->killed = 1;
+            goto fault_end;
+        }
+
+        frame_register((uint64)mem, p, va);
+        p->page_faults++;
+        p->resident_pages++;
+    }
+    
+  fault_end:
+    ; // Let the handler finish naturally so satp is safely returned
   } else {
     printf("usertrap(): unexpected scause 0x%lx pid=%d\n", r_scause(), p->pid);
     printf("            sepc=0x%lx stval=0x%lx\n", r_sepc(), r_stval());
@@ -81,8 +137,51 @@ usertrap(void)
     kexit(-1);
 
   // give up the CPU if this is a timer interrupt.
-  if(which_dev == 2)
-    yield();
+  // PA2 Addition : We don't yield on every tick, but we do want to update the process's tick counts and check for preemption.
+  if(which_dev == 2){
+
+    struct proc *p = myproc(); // Get the current process
+    if (p) {
+
+      // Acquire process lock to safely update tick counts
+      acquire(&p->lock);
+
+      p->ticks_in_current_slice++; // Increment ticks in current time slice
+      p->ticks[p->queue_level]++; // Increment total ticks consumed at current queue level
+
+      int time_slice_quanta[] = {2, 4, 8, 16}; // Time slice quanta for each queue level
+
+      // Check if the process has consumed its entire time slice
+      if (p->ticks_in_current_slice >= time_slice_quanta[p->queue_level]) {
+
+        // Calculate Delta S and Delta T
+        int delta_S = p->syscallcounter - p->syscall_count_snapshot; // Syscalls made since last scheduled
+        int delta_T = p->ticks_in_current_slice; // Ticks consumed in current slice
+
+        // Syscall Aware Demotion Rule: If Delta S >= Delta T, keep the process at the same priority level
+        if (delta_S < delta_T) {
+          // Demote the process to the next lower priority queue, if not already at the lowest
+          if (p->queue_level < 3) {
+            p->queue_level++;
+          }
+        }
+
+        // Else the process is interactive and should not be demoted, so we keep it at the same priority level
+
+        // Release process lock before yielding
+        release(&p->lock);
+        yield(); // Yield to allow scheduler to run other processes
+
+      } else {
+
+        // Release process lock if not yielding yet
+        release(&p->lock);
+
+      }
+
+    }
+
+  }
 
   prepare_return();
 
@@ -152,8 +251,51 @@ kerneltrap()
   }
 
   // give up the CPU if this is a timer interrupt.
-  if(which_dev == 2 && myproc() != 0)
-    yield();
+  // PA2 Addition : We don't yield on every tick, but we do want to update the process's tick counts and check for preemption.
+  if(which_dev == 2 && myproc() != 0){
+
+    struct proc *p = myproc(); // Get the current process
+    if (p) {
+
+      // Acquire process lock to safely update tick counts
+      acquire(&p->lock);
+
+      p->ticks_in_current_slice++; // Increment ticks in current time slice
+      p->ticks[p->queue_level]++; // Increment total ticks consumed at current queue level
+
+      int time_slice_quanta[] = {2, 4, 8, 16}; // Time slice quanta for each queue level
+
+      // Check if the process has consumed its entire time slice
+      if (p->ticks_in_current_slice >= time_slice_quanta[p->queue_level]) {
+
+        // Calculate Delta S and Delta T
+        int delta_S = p->syscallcounter - p->syscall_count_snapshot; // Syscalls made since last scheduled
+        int delta_T = p->ticks_in_current_slice; // Ticks consumed in current slice
+
+        // Syscall Aware Demotion Rule: If Delta S >= Delta T, keep the process at the same priority level
+        if (delta_S < delta_T) {
+          // Demote the process to the next lower priority queue, if not already at the lowest
+          if (p->queue_level < 3) {
+            p->queue_level++;
+          }
+        }
+
+        // Else the process is interactive and should not be demoted, so we keep it at the same priority level
+
+        // Release process lock before yielding
+        release(&p->lock);
+        yield(); // Yield to allow scheduler to run other processes
+
+      } else {
+
+        // Release process lock if not yielding yet
+        release(&p->lock);
+
+      }
+
+    }
+
+  }
 
   // the yield() may have caused some traps to occur,
   // so restore trap registers for use by kernelvec.S's sepc instruction.
@@ -164,11 +306,26 @@ kerneltrap()
 void
 clockintr()
 {
+
+  int boost_trigger = 0;
+
   if(cpuid() == 0){
     acquire(&tickslock);
     ticks++;
     wakeup(&ticks);
+
+    // Check if it's time for a global priority boost
+    if (ticks % 128 == 0) {
+      boost_trigger = 1; // Set flag to trigger global boost outside of lock
+    }
+
     release(&tickslock);
+
+    // Trigger boost outside of tickslock to avoid holding the lock during potentially long operation
+    if (boost_trigger) {
+      global_priority_boost(); // Boost all processes to highest priority every 128 ticks
+    }
+    
   }
 
   // ask for the next timer interrupt. this also clears

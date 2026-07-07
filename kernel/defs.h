@@ -57,8 +57,12 @@ void            ireclaim(int);
 
 // kalloc.c
 void*           kalloc(void);
-void            kfree(void *);
+void            kfree(void*);
 void            kinit(void);
+void            frame_register(uint64, struct proc*, uint64);
+void            frame_unregister(uint64);
+int             clock_evict(void);      // <-- add
+uint64          evict_page(void);       // <-- add
 
 // log.c
 void            initlog(int, struct superblock*);
@@ -101,6 +105,11 @@ void            yield(void);
 int             either_copyout(int user_dst, uint64 dst, void *src, uint64 len);
 int             either_copyin(void *dst, int user_src, uint64 src, uint64 len);
 void            procdump(void);
+// New system call helper functions
+int             getnumchild(void);          // Returns number of alive child processes
+int             getppid(void);              // Returns parent process ID
+int             getchildsyscount(int pid);  // Returns syscall count for child with given pid
+int             getmlfqinfo(int pid, uint64 struct_ptr); // Returns MLFQ info for process with given pid
 
 // swtch.S
 void            swtch(struct context*, struct context*);
@@ -183,3 +192,12 @@ void            virtio_disk_intr(void);
 
 // number of elements in fixed-size array
 #define NELEM(x) (sizeof(x)/sizeof((x)[0]))
+
+// swap.c
+void            swap_init(void);
+int             swap_alloc(void);
+void            swap_free(int);
+void            swap_write(int, char*);
+void            swap_read(int, char*);  // <-- add all of these
+
+uint64 evict_page(void);

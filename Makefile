@@ -28,7 +28,8 @@ OBJS = \
   $K/sysfile.o \
   $K/kernelvec.o \
   $K/plic.o \
-  $K/virtio_disk.o
+  $K/virtio_disk.o\
+  $K/swap.o\
 
 # riscv64-unknown-elf- or riscv64-linux-gnu-
 # perhaps in /opt/riscv/bin
@@ -145,6 +146,47 @@ UPROGS=\
 	$U/_logstress\
 	$U/_forphan\
 	$U/_dorphan\
+	$U/_hello_test\
+	$U/_hello\
+	$U/_getpid2_test\
+	$U/_getpid2\
+	$U/_getppid_test\
+	$U/_getppid\
+	$U/_numchild_test\
+	$U/_getnumchild\
+	$U/_getsysc_test\
+	$U/_childsysc_test\
+	$U/_test_basic\
+	$U/_test_children\
+	$U/_test_fork\
+	$U/_test_syscount\
+	$U/_testsyscount\
+	$U/_getlevel_test\
+	$U/_mlfqinfo_test\
+	$U/_PA2_1\
+	$U/_PA2_2\
+	$U/_PA2_3\
+	$U/_test_boost\
+	$U/_test_mixed\
+	$U/_test_sysheavy\
+	$U/_testchildcount\
+	$U/_testcpu\
+	$U/_testgetcount\
+	$U/_testnumchild\
+	$U/_testvmstats\
+	$U/_vmtest\
+	$U/_PA3_1\
+	$U/_PA3_2\
+	$U/_PA3_3\
+	$U/_PA3_4\
+	$U/_pa4test\
+	$U/_pa4stats\
+	$U/_PA4_A\
+	$U/_PA4_B\
+	$U/_PA4_C\
+	$U/_PA4_D\
+	$U/_PA4_E\
+	$U/_PA4_F
 
 fs.img: mkfs/mkfs README $(UPROGS)
 	mkfs/mkfs fs.img README $(UPROGS)

@@ -1,6 +1,9 @@
+#include "kernel/types.h" // Add this to fix 'uint' errors [cite: 7]
+
 #define SBRK_ERROR ((char *)-1)
 
 struct stat;
+struct mlfqinfo; // Add this forward declaration to fix the visibility error
 
 // system calls
 int fork(void);
@@ -25,6 +28,16 @@ char* sys_sbrk(int,int);
 int pause(int);
 int uptime(void);
 
+// New system calls
+int hello(void);
+int getpid2(void);
+int getppid(void);
+int getnumchild(void);
+int getsyscount(void);
+int getchildsyscount(int pid);
+int getlevel(void);
+int getmlfqinfo(int pid, struct mlfqinfo *struct_ptr);
+
 // ulib.c
 int stat(const char*, struct stat*);
 char* strcpy(char*, const char*);
@@ -47,3 +60,10 @@ void printf(const char*, ...) __attribute__ ((format (printf, 1, 2)));
 // umalloc.c
 void* malloc(uint);
 void free(void*);
+
+struct vmstats;
+int getvmstats(int, struct vmstats*);
+
+int setdisksched(int policy);
+struct diskinfo; // Forward declaration
+int getdiskinfo(int pid, struct diskinfo *di);

@@ -17,6 +17,19 @@ extern char etext[];  // kernel.ld sets this to end of kernel code.
 
 extern char trampoline[]; // trampoline.S
 
+struct frame_entry {
+    int         in_use;
+    struct proc *owner;
+    uint64      va;
+    uint64      pa;
+    int         ref_bit;
+    int         swap_slot;
+};
+// Forward declarations for frame table (defined in kalloc.c)
+extern struct frame_entry frame_table[];
+extern struct spinlock frame_lock;
+extern int frame_count;
+
 // Make a direct-map page table for the kernel.
 pagetable_t
 kvmmake(void)
@@ -199,10 +212,20 @@ uvmunmap(pagetable_t pagetable, uint64 va, uint64 npages, int do_free)
     panic("uvmunmap: not aligned");
 
   for(a = va; a < va + npages*PGSIZE; a += PGSIZE){
-    if((pte = walk(pagetable, a, 0)) == 0) // leaf page table entry allocated?
+    if((pte = walk(pagetable, a, 0)) == 0) 
       continue;   
-    if((*pte & PTE_V) == 0)  // has physical page been allocated?
+      
+    if((*pte & PTE_V) == 0) {
+      // NEW: If the page is not in RAM, check if it's in swap!
+      // If PTE_S is set, free the swap slot so it doesn't leak.
+      if (*pte & PTE_S) {
+        int slot = (int)((*pte) >> 10);
+        swap_free(slot);
+        *pte = 0;
+      }
       continue;
+    }
+    
     if(do_free){
       uint64 pa = PTE2PA(*pte);
       kfree((void*)pa);
@@ -210,7 +233,6 @@ uvmunmap(pagetable_t pagetable, uint64 va, uint64 npages, int do_free)
     *pte = 0;
   }
 }
-
 // Allocate PTEs and physical memory to grow a process from oldsz to
 // newsz, which need not be page aligned.  Returns new size or 0 on error.
 uint64
@@ -449,29 +471,103 @@ copyinstr(pagetable_t pagetable, char *dst, uint64 srcva, uint64 max)
 // that was lazily allocated in sys_sbrk().
 // returns 0 if va is invalid or already mapped, or if
 // out of physical memory, and physical address if successful.
-uint64
-vmfault(pagetable_t pagetable, uint64 va, int read)
-{
+uint64 vmfault(pagetable_t pagetable, uint64 va, int read) {
   uint64 mem;
   struct proc *p = myproc();
-
+  
   if (va >= p->sz)
-    return 0;
+    return 0; // Returning 0 is correct here
+
   va = PGROUNDDOWN(va);
-  if(ismapped(pagetable, va)) {
-    return 0;
+
+  // Check if page was swapped out (PTE_S set, PTE_V clear)
+  pte_t *pte = walk(pagetable, va, 0);
+  if (pte && !(*pte & PTE_V) && (*pte & PTE_S)) {
+    // --- SWAP-IN PATH ---
+    int slot = (int)((*pte) >> 10);
+    uint flags = (*pte) & 0x3FF; // <-- NEW: Extract preserved flags
+
+    mem = (uint64)kalloc();
+    if (mem == 0) {
+      mem = evict_page();
+      if (mem == 0) return 0;
+    }
+    
+    swap_read(slot, (char*)mem);
+    swap_free(slot);
+    
+    // <-- NEW: Restore original flags safely -->
+    *pte = PA2PTE(mem) | (flags & ~PTE_S) | PTE_V;
+    sfence_vma(); // Flush hardware cache
+    
+    frame_register(mem, p, va);
+    p->pages_swapped_in++;
+    p->resident_pages++;
+    p->page_faults++;
+    return mem;
   }
-  mem = (uint64) kalloc();
-  if(mem == 0)
+
+  // NORMAL LAZY ALLOC PATH
+  if(ismapped(pagetable, va))
     return 0;
-  memset((void *) mem, 0, PGSIZE);
+
+  mem = (uint64)kalloc();
+  if(mem == 0) {
+    // memory full — evict a page first
+    mem = evict_page();
+    if (mem == 0) return 0;
+    memset((void*)mem, 0, PGSIZE);
+  } else {
+    memset((void*)mem, 0, PGSIZE);
+  }
+
   if (mappages(p->pagetable, va, PGSIZE, mem, PTE_W|PTE_U|PTE_R) != 0) {
-    kfree((void *)mem);
+    kfree((void*)mem);
     return 0;
   }
+
+  frame_register(mem, p, va);   
+  p->page_faults++;              
+  p->resident_pages++;           
   return mem;
 }
+// Evict the page at frame_table[fi], write to swap, 
+// unmap from owner's page table, return the freed pa
+uint64 evict_page(void) {
+    int fi = clock_evict();
+    if (fi < 0) return 0;
 
+    struct frame_entry *fe = &frame_table[fi];
+    struct proc *victim_proc = fe->owner;
+    uint64 va = fe->va;
+    uint64 pa = fe->pa;
+
+    int slot = swap_alloc();
+    if (slot < 0) panic("evict_page: no swap space");
+
+    swap_write(slot, (char*)pa);
+
+    pte_t *pte = walk(victim_proc->pagetable, va, 0);
+    if (pte == 0) panic("evict_page: pte not found");
+
+    // NEW: Preserve original flags (bottom 10 bits), just clear PTE_V and set PTE_S
+    uint flags = (*pte) & 0x3FF;
+    *pte = (((uint64)slot) << 10) | PTE_S | (flags & ~PTE_V);  
+    
+    // NEW: Flush hardware cache for this specific address
+    sfence_vma();
+
+    victim_proc->pages_evicted++;
+    victim_proc->pages_swapped_out++;
+    victim_proc->resident_pages--;
+
+    acquire(&frame_lock);
+    frame_table[fi].in_use = 0; // Release the "evicting" lock
+    frame_count--;
+    release(&frame_lock);
+
+    return pa;
+}
 int
 ismapped(pagetable_t pagetable, uint64 va)
 {
@@ -484,3 +580,4 @@ ismapped(pagetable_t pagetable, uint64 va)
   }
   return 0;
 }
+
